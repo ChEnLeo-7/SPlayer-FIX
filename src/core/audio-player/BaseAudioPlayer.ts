@@ -24,6 +24,7 @@ export const AUDIO_EVENTS = {
   PLAYING: "playing",
   SEEKING: "seeking",
   EMPTIED: "emptied",
+  MEDIA_ITEM_TRANSITION: "mediaitemtransition",
 } as const;
 
 export type AudioEventType = (typeof AUDIO_EVENTS)[keyof typeof AUDIO_EVENTS];
@@ -31,7 +32,9 @@ export type AudioEventType = (typeof AUDIO_EVENTS)[keyof typeof AUDIO_EVENTS];
 export type AudioEventMap = {
   [K in AudioEventType]: K extends typeof AUDIO_EVENTS.ERROR
     ? CustomEvent<AudioErrorDetail>
-    : CustomEvent<undefined>;
+    : K extends typeof AUDIO_EVENTS.MEDIA_ITEM_TRANSITION
+      ? CustomEvent<{ mediaId?: string; queueIndex?: number }>
+      : CustomEvent<undefined>;
 };
 
 export enum AudioErrorCode {

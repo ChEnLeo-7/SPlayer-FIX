@@ -172,12 +172,22 @@ export const commitAccountSyncProgress = async (
   pullCursor: number,
   versions: SPlayerVersionTable,
   acknowledgedOperationIds: readonly string[] = [],
+  checkpoint?: SPlayerLocalSyncState["checkpoint"],
 ) => {
   await updateAccountSyncState(userId, (state) => {
     const acknowledged = new Set(acknowledgedOperationIds);
     state.pullCursor = Math.max(state.pullCursor, pullCursor);
     state.versions = versions;
     state.outbox = state.outbox.filter((item) => !acknowledged.has(item.operationId));
+    // One IndexedDB record keeps the encrypted snapshot, versions and cursor together.
+    if (
+      checkpoint &&
+      (!state.checkpoint ||
+        checkpoint.cursor >= state.checkpoint.cursor ||
+        checkpoint.baselineIdentity !== state.checkpoint.baselineIdentity)
+    ) {
+      state.checkpoint = checkpoint;
+    }
   });
 };
 

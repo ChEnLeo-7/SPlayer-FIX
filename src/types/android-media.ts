@@ -1,5 +1,6 @@
 export interface AndroidMediaItem {
   id: string;
+  queueIndex?: number;
   url: string;
   title: string;
   artist: string;
@@ -20,6 +21,7 @@ export type AndroidPlaybackEventType =
   | "error"
   | "seeking"
   | "seeked"
+  | "mediaitemtransition"
   | "timeupdate";
 
 export interface AndroidPlaybackEvent {
@@ -33,4 +35,6 @@ export interface AndroidPlaybackEvent {
   message?: string;
   seekId?: number;
   requestedPositionMs?: number;
+  mediaId?: string;
+  queueIndex?: number;
 }

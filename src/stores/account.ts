@@ -83,6 +83,12 @@ import {
   createSPlayerOperationMetadata,
   diffVaultSnapshots,
 } from "@/utils/accountSync";
+import {
+  createAccountCheckpoint,
+  restoreAccountCheckpoint,
+  getAccountCheckpointBaseline,
+} from "@/utils/accountCheckpoint";
+import { createCoalescedAccountWork } from "@/utils/accountWorkScheduler";
 import { isNativeAndroid } from "@/utils/env";
 import axios from "axios";
 import { defineStore } from "pinia";
@@ -161,6 +167,11 @@ export const useAccountStore = defineStore("splayer-account", () => {
   let localAccountChangeHandler: (() => void) | null = null;
   let accountWorkQueue: Promise<void> = Promise.resolve();
   let localChangeGeneration = 0;
+  let baselineIdentity = "";
+  let stagedGeneration = 0;
+
+  // Yield between bounded replay pages so rendering/input can run during initial rebuild.
+  const yieldToPage = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
   const enqueueAccountWork = <T>(work: () => Promise<T>): Promise<T> => {
     const pending = accountWorkQueue.catch(() => undefined).then(work);
@@ -280,6 +291,7 @@ export const useAccountStore = defineStore("splayer-account", () => {
   const stopSyncLifecycle = () => {
     lifecycleActive = false;
     lifecycleGeneration += 1;
+    snapshotWork.cancel();
     eventSource?.close();
     eventSource = null;
     if (syncTimer) clearTimeout(syncTimer);
@@ -345,9 +357,16 @@ export const useAccountStore = defineStore("splayer-account", () => {
     const localState = await getAccountSyncState(accountId);
     const outboxIds = new Set(localState.outbox.map((operation) => operation.operationId));
     const acknowledgedOperationIds = new Set<string>();
-    let cursor = 0;
-    let snapshot = cloneSnapshot(baseline);
-    let versions = createBaselineVersionTable(baseline, 0);
+    const checkpoint = await restoreAccountCheckpoint(
+      localState.checkpoint,
+      accountId,
+      baselineIdentity,
+      info.headCursor,
+      key,
+    );
+    let cursor = checkpoint?.cursor ?? 0;
+    let snapshot = checkpoint?.snapshot ?? cloneSnapshot(baseline);
+    let versions = checkpoint?.versions ?? createBaselineVersionTable(baseline, 0);
 
     while (true) {
       const page = await pullSPlayerOperations({
@@ -369,6 +388,7 @@ export const useAccountStore = defineStore("splayer-account", () => {
       cursor = page.nextCursor;
       if (!page.hasMore && cursor >= page.headCursor) break;
       if (page.operations.length === 0) throw new Error("服务端同步游标不连续");
+      await yieldToPage();
     }
 
     const pendingOperations = await Promise.all(
@@ -431,6 +451,21 @@ export const useAccountStore = defineStore("splayer-account", () => {
     await stageMutations(user.value.id ?? user.value.username, mutations);
   };
 
+  const stageLatestSnapshot = async () => {
+    if (stagedGeneration === localChangeGeneration) return;
+    const generation = localChangeGeneration;
+    await stageSnapshot(exportSnapshot());
+    stagedGeneration = generation;
+  };
+
+  const snapshotWork = createCoalescedAccountWork(
+    () => enqueueAccountWork(stageLatestSnapshot),
+    (error) => {
+      syncStatus.value = "error";
+      lastError.value = getSPlayerApiErrorMessage(error) ?? "账户本地更改保存失败";
+    },
+  );
+
   const stageLegacyDraft = async (
     accountId: string | number,
     baseline: SPlayerVaultSnapshot,
@@ -458,6 +493,7 @@ export const useAccountStore = defineStore("splayer-account", () => {
     stopSyncLifecycle();
     const accountId = accountUser.id ?? accountUser.username;
     const draft = selectedDraft === undefined ? await getAccountDraft(accountId) : selectedDraft;
+    baselineIdentity = await getAccountCheckpointBaseline(nextVault, nextRevision);
     const baseline = await decryptVault(nextVault, unlockedKey);
     const infoResponse = await getSPlayerSyncInfo();
     const forceDraft = selectedDraft !== undefined && selectedDraft !== null;
@@ -494,11 +530,20 @@ export const useAccountStore = defineStore("splayer-account", () => {
     materializedSnapshot = cloneSnapshot(rebuilt.snapshot);
     materializedVersions = rebuilt.versions;
     materializedCursor = rebuilt.cursor;
+    stagedGeneration = localChangeGeneration;
     await commitAccountSyncProgress(
       accountId,
       rebuilt.cursor,
       rebuilt.versions,
       rebuilt.acknowledgedOperationIds,
+      await createAccountCheckpoint(
+        accountId,
+        baselineIdentity,
+        rebuilt.snapshot,
+        rebuilt.versions,
+        rebuilt.cursor,
+        unlockedKey,
+      ),
     );
 
     if (draft) {
@@ -737,10 +782,13 @@ export const useAccountStore = defineStore("splayer-account", () => {
     lastError.value = "";
 
     let state = await getAccountSyncState(accountId);
-    const syncGeneration = localChangeGeneration;
     const batchSize = syncInfo.limits.maxBatchOperations || DEFAULT_BATCH_SIZE;
+    const acceptedOperationIds = new Map<string, number>();
     for (const operations of createSPlayerOperationBatches(state.outbox, batchSize)) {
-      await appendSPlayerOperations({ operations });
+      const accepted = await appendSPlayerOperations({ operations });
+      for (const operation of accepted.operations) {
+        acceptedOperationIds.set(operation.operationId, operation.cursor);
+      }
     }
 
     state = await getAccountSyncState(accountId);
@@ -768,7 +816,21 @@ export const useAccountStore = defineStore("splayer-account", () => {
       if (page.operations.length === 0) throw new Error("服务端同步游标不连续");
     }
 
-    if (localChangeGeneration !== syncGeneration) await stageSnapshot(exportSnapshot());
+    for (const [operationId, acceptedCursor] of acceptedOperationIds) {
+      if (acceptedCursor <= cursor) acknowledgedOperationIds.add(operationId);
+    }
+    await stageLatestSnapshot();
+    if (pulledOperations.length === 0) {
+      if (acknowledgedOperationIds.size > 0 && materializedVersions) {
+        await commitAccountSyncProgress(accountId, cursor, materializedVersions, [
+          ...acknowledgedOperationIds,
+        ]);
+      }
+      const committed = await getAccountSyncState(accountId);
+      syncStatus.value = committed.outbox.length > 0 ? "pending" : "synced";
+      resetRetryBackoff();
+      return;
+    }
     const result = applySPlayerOperations(
       materializedSnapshot ?? exportSnapshot(),
       materializedVersions ?? {},
@@ -780,24 +842,44 @@ export const useAccountStore = defineStore("splayer-account", () => {
     materializedSnapshot = cloneSnapshot(snapshot);
     materializedVersions = versions;
     materializedCursor = cursor;
-    await commitAccountSyncProgress(accountId, cursor, versions, [...acknowledgedOperationIds]);
+    if (pulledOperations.length > 0) {
+      await commitAccountSyncProgress(
+        accountId,
+        cursor,
+        versions,
+        [...acknowledgedOperationIds],
+        await createAccountCheckpoint(
+          accountId,
+          baselineIdentity,
+          snapshot,
+          versions,
+          cursor,
+          vaultKey,
+        ),
+      );
+    }
     const committed = await getAccountSyncState(accountId);
     syncStatus.value = committed.outbox.length > 0 ? "pending" : "synced";
     lastError.value = "";
     resetRetryBackoff();
   };
 
-  const syncNow = (): Promise<void> => {
+  const syncNow = async (): Promise<void> => {
     if (status.value !== "authenticated" || !vaultKey || !user.value) return Promise.resolve();
     if (syncStatus.value === "conflict") {
       return Promise.reject(new Error("请先处理本机旧草稿冲突"));
     }
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = null;
+    await snapshotWork.flush();
     return enqueueAccountWork(async () => {
       if (status.value !== "authenticated" || !vaultKey || !user.value) return;
       try {
+        // Reconcile on explicit/poll sync as well: user input can occur while
+        // remote state is being persisted with watchers suspended.
+        const generation = localChangeGeneration;
         await stageSnapshot(exportSnapshot());
+        stagedGeneration = generation;
         await performSync();
       } catch (error) {
         if (axios.isAxiosError(error) && error.response?.status === 401) {
@@ -837,7 +919,7 @@ export const useAccountStore = defineStore("splayer-account", () => {
       return;
     }
     syncStatus.value = "pending";
-    void enqueueAccountWork(() => stageSnapshot(exportSnapshot()));
+    snapshotWork.request();
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
       syncTimer = null;

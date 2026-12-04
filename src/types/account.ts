@@ -164,6 +164,7 @@ export interface SPlayerLocalSyncState {
   pullCursor: number;
   outbox: EncryptedSPlayerOperation[];
   versions: SPlayerVersionTable;
+  checkpoint?: import("@/utils/accountCheckpoint").AccountCheckpointRecord;
 }
 
 export interface SPlayerSyncSummary {

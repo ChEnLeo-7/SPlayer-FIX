@@ -8,6 +8,7 @@ import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Bundle;
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.MediaItem;
@@ -17,6 +18,7 @@ import androidx.media3.common.Player;
 import androidx.media3.session.MediaController;
 import androidx.media3.session.SessionToken;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -27,6 +29,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.concurrent.Executor;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "SPlayerMedia")
 public final class SPlayerMediaPlugin extends Plugin {
@@ -77,6 +83,12 @@ public final class SPlayerMediaPlugin extends Plugin {
             data.put("errorCode", error.errorCode);
             data.put("message", error.getMessage());
             notifyListeners("playbackEvent", data);
+        }
+
+        @Override
+        public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+            if (mediaItem == null) return;
+            notifyListeners("playbackEvent", createState("mediaitemtransition"));
         }
 
         @Override
@@ -194,22 +206,7 @@ public final class SPlayerMediaPlugin extends Plugin {
         runWithController(call, () -> {
             JSObject item = call.getObject("item");
             if (item == null) throw new IllegalArgumentException("缺少媒体信息");
-            String url = item.getString("url");
-            if (url == null || url.trim().isEmpty()) throw new IllegalArgumentException("播放地址为空");
-            String id = item.getString("id", url);
-            MediaMetadata.Builder metadata = new MediaMetadata.Builder()
-                .setTitle(item.getString("title", "未知歌曲"))
-                .setArtist(item.getString("artist", "未知歌手"))
-                .setAlbumTitle(item.getString("album", "未知专辑"));
-            String artworkUrl = item.getString("artworkUrl");
-            if (artworkUrl != null && !artworkUrl.trim().isEmpty()) {
-                metadata.setArtworkUri(Uri.parse(artworkUrl));
-            }
-            MediaItem mediaItem = new MediaItem.Builder()
-                .setMediaId(id)
-                .setUri(Uri.parse(url))
-                .setMediaMetadata(metadata.build())
-                .build();
+            MediaItem mediaItem = createMediaItem(item);
             boolean autoPlay = call.getBoolean("autoPlay", true);
             long positionMs = Math.max(0L, Math.round(call.getDouble("positionMs", 0.0)));
             emitEvent("loadstart");
@@ -218,6 +215,38 @@ public final class SPlayerMediaPlugin extends Plugin {
             controller.prepare();
             if (positionMs > 0) controller.seekTo(positionMs);
             if (autoPlay) controller.play();
+        });
+    }
+
+    @PluginMethod
+    public void appendMediaItems(PluginCall call) {
+        runWithController(call, () -> {
+            JSArray items = call.getArray("items");
+            if (items == null) throw new IllegalArgumentException("缺少媒体队列");
+            List<MediaItem> mediaItems = new ArrayList<>();
+            for (int index = 0; index < items.length(); index++) {
+                try {
+                    JSONObject item = items.getJSONObject(index);
+                    mediaItems.add(createMediaItem(item));
+                } catch (JSONException error) {
+                    throw new IllegalArgumentException("媒体队列格式错误", error);
+                }
+            }
+            if (!mediaItems.isEmpty()) controller.addMediaItems(mediaItems);
+        });
+    }
+
+    @PluginMethod
+    public void setRepeatMode(PluginCall call) {
+        runWithController(call, () -> {
+            String mode = call.getString("mode", "off");
+            if ("one".equals(mode)) {
+                controller.setRepeatMode(Player.REPEAT_MODE_ONE);
+            } else if ("all".equals(mode)) {
+                controller.setRepeatMode(Player.REPEAT_MODE_ALL);
+            } else {
+                controller.setRepeatMode(Player.REPEAT_MODE_OFF);
+            }
         });
     }
 
@@ -306,7 +335,35 @@ public final class SPlayerMediaPlugin extends Plugin {
         data.put("isPlaying", controller.isPlaying());
         data.put("playWhenReady", controller.getPlayWhenReady());
         data.put("playbackState", controller.getPlaybackState());
+        MediaItem currentItem = controller.getCurrentMediaItem();
+        if (currentItem != null) {
+            data.put("mediaId", currentItem.mediaId);
+            Bundle extras = currentItem.mediaMetadata.extras;
+            if (extras != null && extras.containsKey("queueIndex")) {
+                data.put("queueIndex", extras.getInt("queueIndex"));
+            }
+        }
         return data;
+    }
+
+    private MediaItem createMediaItem(JSONObject item) {
+        String url = item.optString("url", "");
+        if (url.trim().isEmpty()) throw new IllegalArgumentException("播放地址为空");
+        String id = item.optString("id", url);
+        Bundle extras = new Bundle();
+        if (item.has("queueIndex")) extras.putInt("queueIndex", item.optInt("queueIndex", -1));
+        MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+            .setTitle(item.optString("title", "未知歌曲"))
+            .setArtist(item.optString("artist", "未知歌手"))
+            .setAlbumTitle(item.optString("album", "未知专辑"))
+            .setExtras(extras);
+        String artworkUrl = item.optString("artworkUrl", "");
+        if (!artworkUrl.trim().isEmpty()) metadata.setArtworkUri(Uri.parse(artworkUrl));
+        return new MediaItem.Builder()
+            .setMediaId(id)
+            .setUri(Uri.parse(url))
+            .setMediaMetadata(metadata.build())
+            .build();
     }
 
     private void emitEvent(String event) {

@@ -27,6 +27,8 @@ export class Media3Player extends TypedEventTarget<AudioEventMap> implements IPl
   private volume = 1;
   private rate = 1;
   private errorCode = 0;
+  private mediaId: string | undefined;
+  private queueIndex: number | undefined;
   private seekSequence = 0;
   private pendingSeek: {
     id: number;
@@ -70,6 +72,19 @@ export class Media3Player extends TypedEventTarget<AudioEventMap> implements IPl
       return;
     }
     this.applyState(event);
+    const mediaItemChanged =
+      event.queueIndex != null &&
+      (event.queueIndex !== this.queueIndex || event.mediaId !== this.mediaId);
+    if (event.queueIndex != null) {
+      this.queueIndex = event.queueIndex;
+      this.mediaId = event.mediaId;
+    }
+    if (mediaItemChanged && event.event !== "mediaitemtransition") {
+      this.dispatch(AUDIO_EVENTS.MEDIA_ITEM_TRANSITION, {
+        mediaId: event.mediaId,
+        queueIndex: event.queueIndex,
+      });
+    }
     switch (event.event) {
       case "loadstart":
         this.dispatch(AUDIO_EVENTS.LOAD_START);
@@ -91,6 +106,12 @@ export class Media3Player extends TypedEventTarget<AudioEventMap> implements IPl
         break;
       case "emptied":
         this.dispatch(AUDIO_EVENTS.EMPTIED);
+        break;
+      case "mediaitemtransition":
+        this.dispatch(AUDIO_EVENTS.MEDIA_ITEM_TRANSITION, {
+          mediaId: event.mediaId,
+          queueIndex: event.queueIndex,
+        });
         break;
       case "error":
         this.errorCode = event.errorCode ?? AudioErrorCode.NETWORK;

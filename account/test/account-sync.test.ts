@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { buildAccountApp } from "../app.mjs";
-import type { SPlayerOperationMetadata, SPlayerVaultSnapshot } from "../../src/types/account";
+import type {
+  SPlayerAccountMutation,
+  SPlayerOperationMetadata,
+  SPlayerVaultSnapshot,
+} from "../../src/types/account";
+import type { SPlayerDecryptedOperation } from "../../src/utils/accountSync";
 import type { SongType } from "../../src/types/main";
 import {
   createEncryptedVault,
@@ -399,6 +404,293 @@ test("上传操作按条数和请求体字节限制拆批", () => {
     byBytes.map((batch) => batch.length),
     [1, 1, 1],
   );
+});
+
+const mutationOperation = (
+  sequence: number,
+  mutations: SPlayerAccountMutation[],
+  cursor: number | undefined = sequence,
+): SPlayerDecryptedOperation => ({
+  metadata: metadata("batch-device", sequence, sequence - 1),
+  cursor,
+  payload: { schemaVersion: 1, mutations },
+});
+
+const positioned = (index: number) => index.toString(36).padStart(12, "0");
+
+test("批量应用与逐操作应用等价，保留排序、冲突及输入隔离", () => {
+  const baseline = fullSnapshot();
+  baseline.data.userLikeData.songs = [30, 2, 1];
+  baseline.data.likeSongsList.data = [song(30), song(2), song(1)];
+  baseline.local.localPlaylists[0].songs = ["30", "2", "10"];
+  const versions = createBaselineVersionTable(baseline, 0);
+  const operations = [
+    mutationOperation(1, [
+      {
+        collection: "favorite-song",
+        entityId: "2",
+        action: "put",
+        value: { id: 2, song: song(2, "changed"), position: positioned(0) },
+      },
+      { collection: "private-playlist-member", entityId: '["100","2"]', action: "delete" },
+    ]),
+    mutationOperation(2, [
+      {
+        collection: "private-playlist",
+        entityId: "100",
+        action: "put",
+        value: {
+          playlist: { id: 100, name: "renamed", createTime: 1, updateTime: 3 },
+          position: positioned(0),
+        },
+      },
+    ]),
+    mutationOperation(3, [
+      {
+        collection: "private-playlist-member",
+        entityId: '["100","2"]',
+        action: "put",
+        value: { playlistId: 100, songId: "2", position: positioned(0) },
+      },
+    ]),
+    mutationOperation(1, [{ collection: "favorite-song", entityId: "2", action: "delete" }]),
+    mutationOperation(4, [
+      {
+        collection: "favorite-song",
+        entityId: "1",
+        action: "put",
+        value: { id: 1, position: positioned(0) },
+      },
+    ]),
+  ];
+  const original = structuredClone({ baseline, versions, operations });
+  let sequential = { snapshot: baseline, versions };
+  for (const op of operations)
+    sequential = applyAccountMutations(
+      sequential.snapshot,
+      sequential.versions,
+      op.payload.mutations,
+      op.metadata,
+      op.cursor,
+    );
+  const batched = applySPlayerOperations(baseline, versions, operations);
+  assert.deepEqual(batched, sequential);
+  assert.deepEqual(batched.snapshot.data.userLikeData.songs, [1, 2, 30]);
+  assert.deepEqual(
+    batched.snapshot.data.likeSongsList.data.map((item) => item.id),
+    [2, 30],
+  );
+  assert.deepEqual(batched.snapshot.local.localPlaylists[0].songs, ["2", "30", "10"]);
+  assert.deepEqual({ baseline, versions, operations }, original);
+  batched.snapshot.data.likeSongsList.data[0].name = "isolated";
+  assert.deepEqual({ baseline, versions, operations }, original);
+});
+
+test("同批游标回声重新物化后再按因果关系处理后续写入", () => {
+  const baseline = fullSnapshot();
+  const pending = mutationOperation(1, [
+    {
+      collection: "favorite-album",
+      entityId: "4",
+      action: "put",
+      value: { item: { id: 4, name: "own", cover: "a" }, position: positioned(0) },
+    },
+  ]);
+  const optimistic = applySPlayerOperations(baseline, createBaselineVersionTable(baseline, 0), [
+    { ...pending, cursor: undefined },
+  ]);
+  const later = mutationOperation(2, [
+    {
+      collection: "favorite-album",
+      entityId: "4",
+      action: "put",
+      value: { item: { id: 4, name: "later", cover: "b" }, position: positioned(0) },
+    },
+  ]);
+  const echo = applySPlayerOperations(baseline, optimistic.versions, [pending, pending]);
+  assert.equal(echo.snapshot.data.userLikeData.albums[0].name, "own");
+  const result = applySPlayerOperations(baseline, optimistic.versions, [pending, later, pending]);
+  assert.equal(result.snapshot.data.userLikeData.albums[0].name, "later");
+  assert.equal(
+    Object.values(result.versions).find((v) => v.operationId === later.metadata.operationId)
+      ?.cursor,
+    2,
+  );
+});
+
+test("私人歌单删除再添加不复活旧成员，缺失歌单的成员版本仍保留", () => {
+  const baseline = fullSnapshot();
+  const operations = [
+    mutationOperation(1, [
+      {
+        collection: "private-playlist-member",
+        entityId: '["100","11"]',
+        action: "put",
+        value: { playlistId: 100, songId: "11", position: positioned(1) },
+      },
+    ]),
+    mutationOperation(2, [{ collection: "private-playlist", entityId: "100", action: "delete" }]),
+    mutationOperation(3, [
+      {
+        collection: "private-playlist-member",
+        entityId: '["100","12"]',
+        action: "put",
+        value: { playlistId: 100, songId: "12", position: positioned(0) },
+      },
+    ]),
+    mutationOperation(4, [
+      {
+        collection: "private-playlist",
+        entityId: "100",
+        action: "put",
+        value: {
+          playlist: { id: 100, name: "readded", createTime: 1, updateTime: 4 },
+          position: positioned(0),
+        },
+      },
+    ]),
+    mutationOperation(5, [
+      {
+        collection: "private-playlist-member",
+        entityId: '["100","13"]',
+        action: "put",
+        value: { playlistId: 100, songId: "13", position: positioned(0) },
+      },
+    ]),
+  ];
+  const result = applySPlayerOperations(
+    baseline,
+    createBaselineVersionTable(baseline, 0),
+    operations,
+  );
+  assert.deepEqual(result.snapshot.local.localPlaylists[0].songs, ["13"]);
+  assert.ok(
+    Object.values(result.versions).some(
+      (version) => (version.value as { songId?: string })?.songId === "12",
+    ),
+  );
+});
+
+test("未涉及的无版本数组也规范化，空操作批仅克隆", () => {
+  const baseline = fullSnapshot();
+  baseline.data.historyList = [song(30), song(2), song(1)];
+  baseline.data.likeSongsList.detail.count = 999;
+  const empty = applySPlayerOperations(baseline, {}, []);
+  assert.deepEqual(empty.snapshot, baseline);
+  assert.notEqual(empty.snapshot, baseline);
+  const normalized = applySPlayerOperations(baseline, {}, [mutationOperation(1, [])]);
+  assert.deepEqual(
+    normalized.snapshot.data.historyList.map((item) => item.id),
+    [1, 2, 30],
+  );
+  assert.equal(normalized.snapshot.data.likeSongsList.detail.count, 1);
+});
+
+test("重复实体保留旧有首项删除与全成员删除语义", () => {
+  const baseline = fullSnapshot();
+  baseline.data.userLikeData.songs = [1, "1", 2];
+  baseline.data.likeSongsList.data = [song(1, "first"), song(1, "second"), song(2)];
+  baseline.local.localPlaylists[0].songs = ["10", "10", "11"];
+  const result = applyAccountMutations(
+    baseline,
+    {},
+    [
+      {
+        collection: "favorite-song",
+        entityId: "1",
+        action: "put",
+        value: { id: 1, song: song(1, "new"), position: positioned(0) },
+      },
+      { collection: "private-playlist-member", entityId: '["100","10"]', action: "delete" },
+    ],
+    metadata("duplicates", 1),
+  );
+  assert.deepEqual(result.snapshot.data.userLikeData.songs, [2, 1]);
+  assert.deepEqual(
+    result.snapshot.data.likeSongsList.data.map((item) => item.name),
+    ["song-2", "second", "new"],
+  );
+  assert.deepEqual(result.snapshot.local.localPlaylists[0].songs, ["11"]);
+});
+
+test("五千收藏和私人歌单成员批量写入后有序且可批量删除重加", () => {
+  const baseline = emptySnapshot();
+  baseline.local.localPlaylists = [
+    { id: 100, name: "bulk", songs: [], createTime: 1, updateTime: 1 },
+  ];
+  const mutations: SPlayerAccountMutation[] = [];
+  for (let id = 4999; id >= 0; id--) {
+    mutations.push(
+      {
+        collection: "favorite-song",
+        entityId: String(id),
+        action: "put",
+        value: { id, song: song(id), position: positioned(id) },
+      },
+      {
+        collection: "private-playlist-member",
+        entityId: JSON.stringify(["100", String(id)]),
+        action: "put",
+        value: { playlistId: 100, songId: String(id), position: positioned(id) },
+      },
+      {
+        collection: "playlist-song",
+        entityId: String(id),
+        action: "put",
+        value: { item: song(id), position: positioned(id) },
+      },
+    );
+  }
+  const added = applyAccountMutations(
+    baseline,
+    createBaselineVersionTable(baseline, 0),
+    mutations,
+    metadata("bulk", 1),
+    1,
+  );
+  const ids = Array.from({ length: 5000 }, (_, id) => id);
+  assert.deepEqual(added.snapshot.data.userLikeData.songs, ids);
+  assert.deepEqual(added.snapshot.local.localPlaylists[0].songs, ids.map(String));
+  assert.deepEqual(
+    added.snapshot.local.playlistSongs.map((item) => item.id),
+    ids,
+  );
+  const deletes = mutations
+    .filter((_, index) => index % 3 !== 2)
+    .map(
+      (mutation): SPlayerAccountMutation => ({
+        collection: mutation.collection,
+        entityId: mutation.entityId,
+        action: "delete",
+      }),
+    );
+  const result = applySPlayerOperations(added.snapshot, added.versions, [
+    { ...mutationOperation(2, deletes), metadata: metadata("bulk", 2, 1) },
+    { ...mutationOperation(3, mutations), metadata: metadata("bulk", 3, 2) },
+  ]);
+  assert.deepEqual(result.snapshot, added.snapshot);
+});
+
+test("上传拆批精确计算 UTF-8、逗号和边界，超大单项仍独立保留", () => {
+  const operations = Array.from({ length: 4 }, (_, i) => ({
+    ...metadata("设备🎵", i),
+    nonce: "x",
+    ciphertext: "密文🎼".repeat(i + 1),
+  }));
+  const bytes = (items: typeof operations) =>
+    new TextEncoder().encode(JSON.stringify({ operations: items })).byteLength;
+  const limit = bytes(operations.slice(0, 2));
+  assert.deepEqual(
+    createSPlayerOperationBatches(operations, 10, limit).map((batch) => batch.length),
+    [2, 1, 1],
+  );
+  assert.deepEqual(
+    createSPlayerOperationBatches(operations, 10, bytes([operations[0]]) - 1).map(
+      (batch) => batch.length,
+    ),
+    [1, 1, 1, 1],
+  );
+  assert.deepEqual(createSPlayerOperationBatches([], 10, limit), []);
 });
 
 test("删除版本保留为 tombstone", () => {

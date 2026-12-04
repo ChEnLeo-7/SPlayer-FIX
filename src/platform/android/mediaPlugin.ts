@@ -11,6 +11,8 @@ interface SPlayerMediaPlugin {
     autoPlay: boolean;
     positionMs: number;
   }): Promise<void>;
+  appendMediaItems(options: { items: AndroidMediaItem[] }): Promise<void>;
+  setRepeatMode(options: { mode: "off" | "one" | "all" }): Promise<void>;
   play(): Promise<void>;
   pause(): Promise<void>;
   stop(): Promise<void>;
@@ -31,7 +33,11 @@ interface SPlayerMediaPlugin {
 
 export const sPlayerMediaPlugin = registerPlugin<SPlayerMediaPlugin>("SPlayerMedia");
 
-export const createAndroidMediaItem = (song: SongType, url: string): AndroidMediaItem => {
+export const createAndroidMediaItem = (
+  song: SongType,
+  url: string,
+  queueIndex?: number,
+): AndroidMediaItem => {
   const info = getPlayerInfoObj(song) ?? {
     name: song.name || "未知歌曲",
     artist: "未知歌手",
@@ -48,6 +54,7 @@ export const createAndroidMediaItem = (song: SongType, url: string): AndroidMedi
   }
   return {
     id: String(song.originalId ?? song.id),
+    queueIndex,
     url,
     title: info.name,
     artist: info.artist,

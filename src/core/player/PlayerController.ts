@@ -7,7 +7,7 @@ import type { AndroidMediaItem } from "@/types/android-media";
 import { type AudioAnalysis } from "@/types/audio/automix";
 import { calculateLyricIndex } from "@/utils/calc";
 import { getCoverColor } from "@/utils/color";
-import { isElectron, isMac } from "@/utils/env";
+import { isElectron, isMac, isNativeAndroid } from "@/utils/env";
 import { getPlayerInfoObj, getPlaySongData } from "@/utils/format";
 import { handleSongQuality, shuffleArray, sleep } from "@/utils/helper";
 import lastfmScrobbler from "@/utils/lastfmScrobbler";
@@ -16,7 +16,7 @@ import { calculateProgress } from "@/utils/time";
 import type { LyricLine } from "@applemusic-like-lyrics/lyric";
 import { type DebouncedFunc, throttle } from "lodash-es";
 import { useBlobURLManager } from "../resource/BlobURLManager";
-import { createAndroidMediaItem } from "@/platform/android/mediaPlugin";
+import { createAndroidMediaItem, sPlayerMediaPlugin } from "@/platform/android/mediaPlugin";
 import { useAudioManager } from "./AudioManager";
 import { useAutomixManager } from "@/core/automix/AutomixManager";
 import { useLyricManager } from "./LyricManager";
@@ -334,11 +334,12 @@ class PlayerController {
         startSeek,
         options.crossfade ? { duration: options.crossfadeDuration ?? 5 } : undefined,
         initialRate,
-        createAndroidMediaItem(playSongData, audioSource.url),
+        createAndroidMediaItem(playSongData, audioSource.url, statusStore.playIndex),
       );
       if (requestToken !== this.currentRequestToken) return;
       // 后置处理
       await this.afterPlaySetup(playSongData);
+      void this.syncAndroidQueue(requestToken);
       statusStore.playLoading = false;
     } catch (error) {
       if (requestToken === this.currentRequestToken) {
@@ -385,7 +386,7 @@ class PlayerController {
         seek,
         undefined,
         1,
-        createAndroidMediaItem(playSongData, audioSource.url),
+        createAndroidMediaItem(playSongData, audioSource.url, statusStore.playIndex),
       );
       statusStore.playLoading = false;
     } catch (error) {
@@ -552,7 +553,7 @@ class PlayerController {
    * 播放成功后的后续设置
    * @param song 歌曲
    */
-  public async afterPlaySetup(song: SongType) {
+  public async afterPlaySetup(song: SongType, options: { prefetch?: boolean } = {}) {
     const dataStore = useDataStore();
     const musicStore = useMusicStore();
     const settingStore = useSettingStore();
@@ -570,7 +571,9 @@ class PlayerController {
     }
 
     // 预载下一首
-    if (settingStore.useNextPrefetch) songManager.prefetchNextSong();
+    if (settingStore.useNextPrefetch && options.prefetch !== false && !isNativeAndroid) {
+      songManager.prefetchNextSong();
+    }
 
     // Last.fm Scrobbler
     if (settingStore.lastfm.enabled && settingStore.isLastfmConfigured) {
@@ -712,6 +715,9 @@ class PlayerController {
       // 自动播放下一首
       this.nextOrPrev("next", true, true);
     });
+    audioManager.addEventListener("mediaitemtransition", (event) => {
+      this.handleAndroidMediaItemTransition(event.detail.queueIndex, event.detail.mediaId);
+    });
     // 进度更新
     this.onTimeUpdate = throttle(() => {
       // AB 循环
@@ -784,6 +790,70 @@ class PlayerController {
       const errCode = e.detail.errorCode;
       this.handlePlaybackError(errCode, this.getSeek());
     });
+  }
+
+  private async syncAndroidQueue(requestToken: number) {
+    if (!isNativeAndroid) return;
+    const dataStore = useDataStore();
+    const musicStore = useMusicStore();
+    const statusStore = useStatusStore();
+    const songManager = useSongManager();
+    const isPersonalFm = statusStore.personalFmMode;
+    const playList = isPersonalFm ? musicStore.personalFM.list : dataStore.playList;
+    const currentIndex = isPersonalFm ? musicStore.personalFM.playIndex : statusStore.playIndex;
+    if (currentIndex < 0 || currentIndex >= playList.length) return;
+
+    const repeatMode = statusStore.repeatMode;
+    await sPlayerMediaPlugin.setRepeatMode({
+      mode: repeatMode === "one" ? "one" : repeatMode === "list" ? "all" : "off",
+    });
+
+    const queueIndexes: number[] = [];
+    for (let index = currentIndex + 1; index < playList.length; index++) queueIndexes.push(index);
+    if (!isPersonalFm && repeatMode === "list") {
+      for (let index = 0; index < currentIndex; index++) queueIndexes.push(index);
+    }
+
+    for (const queueIndex of queueIndexes) {
+      if (requestToken !== this.currentRequestToken) return;
+      const song = playList[queueIndex];
+      if (!song || this.shouldSkipSong(song)) continue;
+      try {
+        const audioSource = await songManager.getAudioSource(song);
+        if (requestToken !== this.currentRequestToken) return;
+        if (!audioSource.url) continue;
+        await sPlayerMediaPlugin.appendMediaItems({
+          items: [createAndroidMediaItem(song, audioSource.url, queueIndex)],
+        });
+      } catch (error) {
+        console.warn(`Android 后台队列跳过歌曲 ${song.id}:`, error);
+      }
+    }
+  }
+
+  private handleAndroidMediaItemTransition(queueIndex?: number, mediaId?: string) {
+    if (!isNativeAndroid || queueIndex == null || queueIndex < 0) return;
+    const dataStore = useDataStore();
+    const musicStore = useMusicStore();
+    const statusStore = useStatusStore();
+    const playList = statusStore.personalFmMode ? musicStore.personalFM.list : dataStore.playList;
+    const song = playList[queueIndex];
+    if (!song) return;
+    const songId = String(song.originalId ?? song.id);
+    const currentIndex = statusStore.personalFmMode
+      ? musicStore.personalFM.playIndex
+      : statusStore.playIndex;
+    if (queueIndex === currentIndex && songId === mediaId) return;
+
+    lastfmScrobbler.stop();
+    if (statusStore.personalFmMode) musicStore.personalFM.playIndex = queueIndex;
+    else statusStore.playIndex = queueIndex;
+    this.currentAnalysis = null;
+    this.currentAnalysisKey = null;
+    this.currentAnalysisKind = "none";
+    this.setupSongUI(song, 0);
+    statusStore.playLoading = false;
+    void this.afterPlaySetup(song, { prefetch: false });
   }
 
   /**

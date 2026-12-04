@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   applyPreferencesSnapshot,
   exportPreferencesSnapshot,
+  isAccountSnapshotEqual,
   sanitizePreferencesSnapshot,
 } from "../../src/utils/accountPreferences";
 
@@ -154,6 +155,88 @@ test("账户偏好只导出白名单并兼容旧快照", () => {
   assert.equal(targetStatus.playVolume, 0.9);
   assert.equal(targetShortcut.shortcutList.playNext.shortcut, "KeyN");
   assert.equal(targetShortcut.shortcutList.playNext.globalShortcut, "CmdOrCtrl+Shift+Right");
+});
+
+test("应用未变化偏好不会执行 setting 或 status patch", () => {
+  const targetSetting = createSettingFixture();
+  const targetStatus = createStatusFixture();
+  const targetShortcut = createShortcutFixture();
+  const snapshot = {
+    schemaVersion: 1 as const,
+    setting: {
+      themeMode: "auto",
+      themeCustomColor: "#fe7971",
+      lyricFontSize: 46,
+      sidebarHide: { hideCloud: false },
+      useNextPrefetch: true,
+      dynamicCover: false,
+      showSpectrums: false,
+      playerBackgroundFps: 30,
+      playerBackgroundRenderScale: 0.5,
+      enablePlayerSwipeGesture: true,
+    },
+    status: {
+      pureLyricMode: false,
+      listSortField: "default",
+      listSortOrder: "default",
+      playIndex: -1,
+      playListShow: false,
+      showFullPlayer: false,
+      showPlayerComment: false,
+    },
+    shortcut: { playOrPause: "Space", playNext: "CmdOrCtrl+ArrowRight" },
+  };
+  let settingPatches = 0;
+  let statusPatches = 0;
+
+  applyPreferencesSnapshot(
+    snapshot,
+    { $state: targetSetting as never, $patch: () => settingPatches++ },
+    { $state: targetStatus as never, $patch: () => statusPatches++ },
+    targetShortcut as never,
+  );
+
+  assert.equal(settingPatches, 0);
+  assert.equal(statusPatches, 0);
+});
+
+test("应用单个偏好变化时只 patch 变化的 setting 字段一次", () => {
+  const targetSetting = createSettingFixture();
+  const targetStatus = createStatusFixture();
+  const targetShortcut = createShortcutFixture();
+  const settingPatches: Record<string, unknown>[] = [];
+  let statusPatches = 0;
+
+  applyPreferencesSnapshot(
+    {
+      schemaVersion: 1,
+      setting: { themeMode: "dark", lyricFontSize: 46 },
+      status: { pureLyricMode: false, playIndex: -1 },
+      shortcut: { playOrPause: "Space", playNext: "CmdOrCtrl+ArrowRight" },
+    },
+    {
+      $state: targetSetting as never,
+      $patch: (patch) => settingPatches.push(patch as Record<string, unknown>),
+    },
+    { $state: targetStatus as never, $patch: () => statusPatches++ },
+    targetShortcut as never,
+  );
+
+  assert.deepEqual(settingPatches, [{ themeMode: "dark" }]);
+  assert.equal(statusPatches, 0);
+  assert.equal(targetSetting.themeMode, "auto");
+});
+
+test("账户快照比较遵循 JSON 对象语义", () => {
+  assert.equal(isAccountSnapshotEqual({ a: 1, b: undefined }, { a: 1 }), true);
+  assert.equal(
+    isAccountSnapshotEqual({ nested: { b: 2, a: 1 } }, { nested: { a: 1, b: 2 } }),
+    true,
+  );
+  assert.equal(isAccountSnapshotEqual([{ a: undefined }], [{}]), true);
+  assert.equal(isAccountSnapshotEqual([undefined], [null]), true);
+  assert.equal(isAccountSnapshotEqual([1, 2], [2, 1]), false);
+  assert.equal(isAccountSnapshotEqual({ a: 1 }, { a: 1, b: null }), false);
 });
 
 test("旧版播放快捷键迁移为空格且保留自定义值", () => {

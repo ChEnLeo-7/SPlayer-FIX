@@ -66,17 +66,22 @@ export const createSPlayerOperationBatches = (
 ): EncryptedSPlayerOperation[][] => {
   const batches: EncryptedSPlayerOperation[][] = [];
   let batch: EncryptedSPlayerOperation[] = [];
+  const encoder = new TextEncoder();
+  const envelopeBytes = encoder.encode(JSON.stringify({ operations: [] })).byteLength;
+  let batchBytes = envelopeBytes;
   for (const operation of operations) {
-    const candidate = [...batch, operation];
-    const exceedsCount = candidate.length > maximumOperations;
-    const exceedsBytes =
-      new TextEncoder().encode(JSON.stringify({ operations: candidate })).byteLength > maximumBytes;
-    if (batch.length > 0 && (exceedsCount || exceedsBytes)) {
+    const operationBytes = encoder.encode(JSON.stringify(operation)).byteLength;
+    const candidateBytes = batchBytes + operationBytes + (batch.length > 0 ? 1 : 0);
+    if (
+      batch.length > 0 &&
+      (batch.length + 1 > maximumOperations || candidateBytes > maximumBytes)
+    ) {
       batches.push(batch);
-      batch = [operation];
-    } else {
-      batch = candidate;
+      batch = [];
+      batchBytes = envelopeBytes;
     }
+    batchBytes += operationBytes + (batch.length > 0 ? 1 : 0);
+    batch.push(operation);
   }
   if (batch.length > 0) batches.push(batch);
   return batches;
@@ -257,105 +262,164 @@ const ensurePreferences = (snapshot: SPlayerVaultSnapshot) => {
   return snapshot.preferences;
 };
 
-const removeById = <T extends { id: number | string }>(items: T[], entityId: string) => {
-  const index = items.findIndex((item) => String(item.id) === entityId);
-  if (index !== -1) items.splice(index, 1);
-};
+/** Ordered slots retain legacy duplicates while indexing removals in constant time. */
+class MutationIndex<T> {
+  private readonly slots = new Map<number, T>();
+  private readonly keys = new Map<string, Set<number>>();
+  private nextSlot = 0;
 
-const applyMutationValue = (snapshot: SPlayerVaultSnapshot, mutation: SPlayerAccountMutation) => {
-  const deleting = mutation.action === "delete";
-  switch (mutation.collection) {
-    case "favorite-song": {
-      snapshot.data.userLikeData.songs = snapshot.data.userLikeData.songs.filter(
-        (id) => String(id) !== mutation.entityId,
-      );
-      removeById(snapshot.data.likeSongsList.data, mutation.entityId);
-      if (!deleting) {
-        const value = clone(mutation.value) as FavoriteSongValue;
-        snapshot.data.userLikeData.songs.push(value.id);
-        if (value.song) snapshot.data.likeSongsList.data.push(value.song);
-      }
-      break;
-    }
-    case "favorite-song-list":
-      if (!deleting) snapshot.data.likeSongsList.detail = clone(mutation.value) as CoverType;
-      break;
-    case "favorite-playlist":
-    case "favorite-album":
-    case "favorite-artist":
-    case "favorite-mv":
-    case "favorite-podcast": {
-      const property = {
-        "favorite-playlist": "playlists",
-        "favorite-album": "albums",
-        "favorite-artist": "artists",
-        "favorite-mv": "mvs",
-        "favorite-podcast": "djs",
-      }[mutation.collection] as "playlists";
-      const items = snapshot.data.userLikeData[property] as Array<{ id: number | string }>;
-      removeById(items, mutation.entityId);
-      if (!deleting) {
-        const value = clone(mutation.value) as PositionedValue<{ id: number | string }>;
-        items.push(value.item);
-      }
-      break;
-    }
-    case "private-playlist": {
-      const existing = snapshot.local.localPlaylists.find(
-        (playlist) => String(playlist.id) === mutation.entityId,
-      );
-      removeById(snapshot.local.localPlaylists, mutation.entityId);
-      if (!deleting) {
-        const value = clone(mutation.value) as PrivatePlaylistValue;
-        snapshot.local.localPlaylists.push({ ...value.playlist, songs: existing?.songs ?? [] });
-      }
-      break;
-    }
-    case "private-playlist-member": {
-      const value = clone(mutation.value) as PrivatePlaylistMemberValue | undefined;
-      const pair = value ?? (JSON.parse(mutation.entityId) as [string, string]);
-      const playlistId = "playlistId" in pair ? pair.playlistId : pair[0];
-      const songId = "songId" in pair ? pair.songId : pair[1];
-      const playlist = snapshot.local.localPlaylists.find(
-        (item) => String(item.id) === String(playlistId),
-      );
-      if (playlist) {
-        playlist.songs = playlist.songs.filter((id) => id !== String(songId));
-        if (!deleting) playlist.songs.push(String(songId));
-      }
-      break;
-    }
-    case "playlist-song":
-    case "history": {
-      const items =
-        mutation.collection === "playlist-song"
-          ? snapshot.local.playlistSongs
-          : snapshot.data.historyList;
-      removeById(items, mutation.entityId);
-      if (!deleting) {
-        const value = clone(mutation.value) as PositionedValue<SongType>;
-        items.push(value.item);
-      }
-      break;
-    }
-    case "setting":
-    case "status":
-    case "shortcut": {
-      const preferences = ensurePreferences(snapshot);
-      const target = preferences[mutation.collection];
-      if (deleting) delete target[mutation.entityId];
-      else target[mutation.entityId] = clone(mutation.value) as never;
-      break;
-    }
-    case "queue":
-      if (
-        !deleting &&
-        (mutation.entityId === "playList" || mutation.entityId === "originalPlayList")
-      ) {
-        snapshot.data[mutation.entityId] = clone(mutation.value) as SongType[];
-      }
-      break;
+  constructor(
+    items: readonly T[],
+    private readonly keyOf: (item: T) => string,
+  ) {
+    for (const item of items) this.append(item);
   }
+
+  append(item: T) {
+    const slot = this.nextSlot++;
+    const key = this.keyOf(item);
+    this.slots.set(slot, item);
+    let entries = this.keys.get(key);
+    if (!entries) this.keys.set(key, (entries = new Set()));
+    entries.add(slot);
+  }
+
+  first(key: string): T | undefined {
+    const slot = this.keys.get(key)?.values().next().value;
+    return slot === undefined ? undefined : this.slots.get(slot);
+  }
+
+  remove(key: string, all = false) {
+    const entries = this.keys.get(key);
+    if (!entries) return;
+    for (const slot of entries) {
+      this.slots.delete(slot);
+      entries.delete(slot);
+      if (!all) break;
+    }
+    if (entries.size === 0) this.keys.delete(key);
+  }
+
+  values(): T[] {
+    return [...this.slots.values()];
+  }
+}
+
+const createMutationWriter = (snapshot: SPlayerVaultSnapshot) => {
+  const indexes = new Map<unknown[], MutationIndex<unknown>>();
+  const indexFor = <T>(items: T[], keyOf: (item: T) => string): MutationIndex<T> => {
+    let index = indexes.get(items);
+    if (!index) {
+      index = new MutationIndex(items, keyOf) as MutationIndex<unknown>;
+      indexes.set(items, index);
+    }
+    return index as MutationIndex<T>;
+  };
+  const byId = <T extends { id: number | string }>(items: T[]) =>
+    indexFor(items, (item) => String(item.id));
+  const materialize = () => {
+    // Arrays remain stable while operations run; publish each staged index only once.
+    for (const [items, index] of indexes) {
+      items.length = 0;
+      for (const item of index.values()) items.push(item);
+    }
+  };
+  const apply = (mutation: SPlayerAccountMutation) => {
+    const deleting = mutation.action === "delete";
+    switch (mutation.collection) {
+      case "favorite-song": {
+        const ids = indexFor(snapshot.data.userLikeData.songs, String);
+        const songs = byId(snapshot.data.likeSongsList.data);
+        ids.remove(mutation.entityId, true);
+        songs.remove(mutation.entityId);
+        if (!deleting) {
+          const value = clone(mutation.value) as FavoriteSongValue;
+          ids.append(value.id);
+          if (value.song) songs.append(value.song);
+        }
+        break;
+      }
+      case "favorite-song-list":
+        if (!deleting) snapshot.data.likeSongsList.detail = clone(mutation.value) as CoverType;
+        break;
+      case "favorite-playlist":
+      case "favorite-album":
+      case "favorite-artist":
+      case "favorite-mv":
+      case "favorite-podcast": {
+        const property = {
+          "favorite-playlist": "playlists",
+          "favorite-album": "albums",
+          "favorite-artist": "artists",
+          "favorite-mv": "mvs",
+          "favorite-podcast": "djs",
+        }[mutation.collection] as "playlists";
+        const items = snapshot.data.userLikeData[property] as Array<{ id: number | string }>;
+        const index = byId(items);
+        index.remove(mutation.entityId);
+        if (!deleting) {
+          const value = clone(mutation.value) as PositionedValue<{ id: number | string }>;
+          index.append(value.item);
+        }
+        break;
+      }
+      case "private-playlist": {
+        const playlists = byId(snapshot.local.localPlaylists);
+        const existing = playlists.first(mutation.entityId);
+        playlists.remove(mutation.entityId);
+        if (!deleting) {
+          const value = clone(mutation.value) as PrivatePlaylistValue;
+          playlists.append({ ...value.playlist, songs: existing?.songs ?? [] });
+        }
+        break;
+      }
+      case "private-playlist-member": {
+        const value = clone(mutation.value) as PrivatePlaylistMemberValue | undefined;
+        const pair = value ?? (JSON.parse(mutation.entityId) as [string, string]);
+        const playlistId = "playlistId" in pair ? pair.playlistId : pair[0];
+        const songId = "songId" in pair ? pair.songId : pair[1];
+        const playlist = byId(snapshot.local.localPlaylists).first(String(playlistId));
+        if (playlist) {
+          const members = indexFor(playlist.songs, String);
+          members.remove(String(songId), true);
+          if (!deleting) members.append(String(songId));
+        }
+        break;
+      }
+      case "playlist-song":
+      case "history": {
+        const items =
+          mutation.collection === "playlist-song"
+            ? snapshot.local.playlistSongs
+            : snapshot.data.historyList;
+        const index = byId(items);
+        index.remove(mutation.entityId);
+        if (!deleting) {
+          const value = clone(mutation.value) as PositionedValue<SongType>;
+          index.append(value.item);
+        }
+        break;
+      }
+      case "setting":
+      case "status":
+      case "shortcut": {
+        const preferences = ensurePreferences(snapshot);
+        const target = preferences[mutation.collection];
+        if (deleting) delete target[mutation.entityId];
+        else target[mutation.entityId] = clone(mutation.value) as never;
+        break;
+      }
+      case "queue":
+        if (
+          !deleting &&
+          (mutation.entityId === "playList" || mutation.entityId === "originalPlayList")
+        ) {
+          snapshot.data[mutation.entityId] = clone(mutation.value) as SongType[];
+        }
+        break;
+    }
+  };
+  return { apply, materialize };
 };
 
 const getPosition = (
@@ -421,9 +485,17 @@ export const applyAccountMutations = (
   metadata: SPlayerOperationMetadata,
   cursor?: number,
 ): SPlayerMutationResult => {
-  const snapshot = clone(source);
-  const versions = clone(sourceVersions);
-  for (const mutation of mutations) {
+  return applySPlayerOperations(source, sourceVersions, [
+    { metadata, cursor, payload: { schemaVersion: 1, mutations: [...mutations] } },
+  ]);
+};
+
+const applyOperation = (
+  versions: SPlayerVersionTable,
+  writer: ReturnType<typeof createMutationWriter>,
+  { metadata, cursor, payload }: SPlayerDecryptedOperation,
+) => {
+  for (const mutation of payload.mutations) {
     const key = getSPlayerMutationKey(mutation.collection, mutation.entityId);
     const current = versions[key];
     const incoming: SPlayerEntityVersion = {
@@ -435,16 +507,14 @@ export const applyAccountMutations = (
     if (current?.operationId === incoming.operationId) {
       if (incoming.cursor !== undefined && current.cursor === undefined) {
         current.cursor = incoming.cursor;
-        applyMutationValue(snapshot, mutation);
+        writer.apply(mutation);
       }
       continue;
     }
     if (!isIncomingWinner(current, incoming)) continue;
-    applyMutationValue(snapshot, mutation);
+    writer.apply(mutation);
     versions[key] = incoming;
   }
-  normalizeSnapshotOrder(snapshot, versions);
-  return { snapshot, versions };
 };
 
 /** 以任意顺序应用操作，结果由因果关系和稳定排序决定 */
@@ -453,17 +523,16 @@ export const applySPlayerOperations = (
   sourceVersions: SPlayerVersionTable,
   operations: readonly SPlayerDecryptedOperation[],
 ): SPlayerMutationResult => {
-  let result: SPlayerMutationResult = { snapshot: clone(source), versions: clone(sourceVersions) };
-  for (const operation of operations) {
-    result = applyAccountMutations(
-      result.snapshot,
-      result.versions,
-      operation.payload.mutations,
-      operation.metadata,
-      operation.cursor,
-    );
+  const snapshot = clone(source);
+  const versions = clone(sourceVersions);
+  const writer = createMutationWriter(snapshot);
+  for (const operation of operations) applyOperation(versions, writer, operation);
+  if (operations.length > 0) {
+    writer.materialize();
+    // Even unrelated/losing operations historically normalize unversioned source arrays.
+    normalizeSnapshotOrder(snapshot, versions);
   }
-  return result;
+  return { snapshot, versions };
 };
 
 /** 为旧 schema 1 快照建立同步基线版本表 */

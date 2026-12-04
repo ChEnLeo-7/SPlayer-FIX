@@ -85,6 +85,14 @@ public final class PlaybackService extends MediaSessionService {
                 if (PREVIOUS_COMMAND.equals(command)) direction = "previous";
                 if (NEXT_COMMAND.equals(command)) direction = "next";
                 if (direction != null) {
+                    if ("previous".equals(direction) && session.getPlayer().hasPreviousMediaItem()) {
+                        session.getPlayer().seekToPreviousMediaItem();
+                        return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS));
+                    }
+                    if ("next".equals(direction) && session.getPlayer().hasNextMediaItem()) {
+                        session.getPlayer().seekToNextMediaItem();
+                        return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS));
+                    }
                     Intent intent = new Intent(ACTION_NAVIGATION)
                         .setPackage(getPackageName())
                         .putExtra(EXTRA_DIRECTION, direction);

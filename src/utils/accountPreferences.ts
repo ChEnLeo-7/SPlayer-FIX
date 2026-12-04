@@ -222,6 +222,35 @@ const SORT_ORDERS = ["default", "asc", "desc"];
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+export const isAccountSnapshotEqual = (left: unknown, right: unknown): boolean => {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((value, index) =>
+      isAccountSnapshotEqual(
+        value === undefined ? null : value,
+        right[index] === undefined ? null : right[index],
+      ),
+    );
+  }
+  if (isPlainObject(left) || isPlainObject(right)) {
+    if (!isPlainObject(left) || !isPlainObject(right)) return false;
+    const leftKeys = Object.keys(left)
+      .filter((key) => left[key] !== undefined)
+      .sort();
+    const rightKeys = Object.keys(right)
+      .filter((key) => right[key] !== undefined)
+      .sort();
+    return (
+      leftKeys.length === rightKeys.length &&
+      leftKeys.every(
+        (key, index) => key === rightKeys[index] && isAccountSnapshotEqual(left[key], right[key]),
+      )
+    );
+  }
+  return false;
+};
+
 const sanitizeValue = (value: unknown, template: unknown): unknown => {
   if (typeof template === "boolean") return typeof value === "boolean" ? value : template;
   if (typeof template === "number") {
@@ -378,10 +407,28 @@ export const applyPreferencesSnapshot = (
   },
 ) => {
   const preferences = sanitizePreferencesSnapshot(value, defaults);
-  setting.$patch(preferences.setting as Partial<SettingState>);
-  status.$patch(preferences.status as Partial<StatusState>);
+  const changedSettings = Object.fromEntries(
+    Object.entries(preferences.setting).filter(
+      ([key, nextValue]) =>
+        !isAccountSnapshotEqual(setting.$state[key as keyof SettingState], nextValue),
+    ),
+  );
+  const changedStatus = Object.fromEntries(
+    Object.entries(preferences.status).filter(
+      ([key, nextValue]) =>
+        !isAccountSnapshotEqual(status.$state[key as keyof StatusState], nextValue),
+    ),
+  );
+  if (Object.keys(changedSettings).length > 0) {
+    setting.$patch(changedSettings as Partial<SettingState>);
+  }
+  if (Object.keys(changedStatus).length > 0) {
+    status.$patch(changedStatus as Partial<StatusState>);
+  }
   for (const [key, nextShortcut] of Object.entries(preferences.shortcut)) {
     const shortcutItem = shortcut.shortcutList[key as keyof ShortcutStore["shortcutList"]];
-    if (shortcutItem) shortcutItem.shortcut = nextShortcut;
+    if (shortcutItem && !isAccountSnapshotEqual(shortcutItem.shortcut, nextShortcut)) {
+      shortcutItem.shortcut = nextShortcut;
+    }
   }
 };

@@ -299,7 +299,12 @@ export class AudioElementPlayer extends BaseAudioPlayer {
       if (element === this.audioElement) this.isInternalSeeking = false;
     });
 
-    const events: AudioEventType[] = Object.values(AUDIO_EVENTS);
+    const events = Object.values(AUDIO_EVENTS).filter(
+      (
+        eventType,
+      ): eventType is Exclude<AudioEventType, typeof AUDIO_EVENTS.MEDIA_ITEM_TRANSITION> =>
+        eventType !== AUDIO_EVENTS.MEDIA_ITEM_TRANSITION,
+    );
 
     events.forEach((eventType) => {
       element.addEventListener(eventType, (e) => {

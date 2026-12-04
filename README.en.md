@@ -22,13 +22,13 @@ SPlayer-FIX is a community-maintained derivative of [SPlayer](https://github.com
 
 ### Comparison Baseline
 
-The comparison below uses upstream commit [`40d9ec60`](https://github.com/SPlayer-Dev/SPlayer/commit/40d9ec606cc1e323c964ffea7bf0ab02f137e93b), the last upstream commit before this fork's custom work, as its baseline and compares it with SPlayer-FIX `v3.2.4`. It describes differences from the upstream snapshot at the time of the fork; it does not claim that upstream has not added similar features since then.
+The comparison below uses upstream commit [`40d9ec60`](https://github.com/SPlayer-Dev/SPlayer/commit/40d9ec606cc1e323c964ffea7bf0ab02f137e93b), the last upstream commit before this fork's custom work, as its baseline and compares it with SPlayer-FIX `v3.2.5`. It describes differences from the upstream snapshot at the time of the fork; it does not claim that upstream has not added similar features since then.
 
 At that baseline, upstream SPlayer already included an Electron desktop app, Docker-based Web deployment, song downloads, source unblocking and fallback, a mobile full-screen player, swipe gestures, and configurable shortcuts. The list below only covers behavior that SPlayer-FIX added, extended, or changed on top of that foundation.
 
 ### Detailed Differences
 
-| #   | Area                           | Upstream baseline                                                                         | SPlayer-FIX v3.2.4                                                                                                                                                                                                                                                 |
+| #   | Area                           | Upstream baseline                                                                         | SPlayer-FIX v3.2.5                                                                                                                                                                                                                                                 |
 | --- | ------------------------------ | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | Android application            | No standalone Android project or APK pipeline; mobile use primarily relied on the Web app | Adds a Capacitor-based Android application, a dedicated Web build, a Gradle project, and a universal APK release pipeline supporting Android 7.0 (API 24) and newer                                                                                                |
 | 2   | Native Android playback        | Relied on browser audio and had no Android media service                                  | Adds an AndroidX Media3/ExoPlayer player and `MediaSessionService` with background playback, lock-screen and notification controls, headset buttons, audio focus, pause-on-unplug, playback speed, and system previous/next actions                                |
@@ -66,7 +66,7 @@ At that baseline, upstream SPlayer already included an Electron desktop app, Doc
 2. **Use HTTPS on public networks.** Android can connect to HTTP on a trusted LAN, but it will not persist the account-vault unlock key over HTTP. Public deployments should use trusted HTTPS and disable insecure HTTP support.
 3. **The server cannot read synchronized payloads.** End-to-end encryption protects content, but operational metadata such as usernames, sessions, device cursors, ciphertext sizes, and operation times is not hidden.
 4. **Source matching does not grant content rights.** Matching and fallback improve playback availability but do not guarantee access or remove membership, payment, regional, or copyright restrictions.
-5. **Release signing.** The `v3.2.4` Android APK is signed with a debug certificate, and desktop packages do not use a commercial code-signing certificate. The operating system may show an unknown-developer warning; verify the SHA-256 value published on the Release page before updating.
+5. **Release signing.** The `v3.2.5` Android APK uses this project's dedicated release certificate. It differs from the debug certificate used for `v3.2.4`, so back up app data and uninstall the old version before installing. Desktop packages are not signed with a commercial code-signing certificate; verify the SHA-256 published on the Release page before installing.
 
 ## Important Notice
 

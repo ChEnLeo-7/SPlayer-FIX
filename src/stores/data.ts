@@ -15,6 +15,7 @@ import { playlistCatlist } from "@/api/playlist";
 import { cloneDeep, isEmpty } from "lodash-es";
 import { formatCategoryList } from "@/utils/format";
 import { getStartupGuestSnapshot } from "@/utils/accountScope";
+import { isAccountSnapshotEqual } from "@/utils/accountPreferences";
 import localforage from "localforage";
 
 interface ListState {
@@ -166,22 +167,36 @@ export const useDataStore = defineStore("data", {
     },
     /** 应用并持久化账户作用域数据 */
     async applyAccountSnapshot(snapshot: DataScopeSnapshot): Promise<void> {
-      const data = cloneDeep(snapshot);
-      this.userLikeData = data.userLikeData;
-      this.likeSongsList = {
-        detail: data.likeSongsList.detail,
-        data: markRaw(data.likeSongsList.data),
-      };
-      this.historyList = markRaw(data.historyList);
-      this.playList = markRaw(data.playList);
-      this.originalPlayList = markRaw(data.originalPlayList);
-      await Promise.all([
-        ...Object.entries(data.userLikeData).map(([key, value]) => userDB.setItem(key, value)),
-        musicDB.setItem("likeSongsList", data.likeSongsList),
-        musicDB.setItem("historyList", data.historyList),
-        musicDB.setItem("playList", data.playList),
-        musicDB.setItem("originalPlayList", data.originalPlayList),
-      ]);
+      const writes: Promise<unknown>[] = [];
+      const nextUserLikeData = { ...toRaw(this.userLikeData) };
+      let userLikeDataChanged = false;
+
+      for (const key of Object.keys(snapshot.userLikeData) as UserDataKeys[]) {
+        const value = snapshot.userLikeData[key];
+        if (isAccountSnapshotEqual(toRaw(this.userLikeData[key]), value)) continue;
+        const nextValue = cloneDeep(value);
+        Object.assign(nextUserLikeData, { [key]: nextValue });
+        userLikeDataChanged = true;
+        writes.push(userDB.setItem(key, nextValue));
+      }
+      if (userLikeDataChanged) this.userLikeData = nextUserLikeData;
+
+      if (!isAccountSnapshotEqual(toRaw(this.likeSongsList), snapshot.likeSongsList)) {
+        const likeSongsList = cloneDeep(snapshot.likeSongsList);
+        this.likeSongsList = {
+          detail: likeSongsList.detail,
+          data: markRaw(likeSongsList.data),
+        };
+        writes.push(musicDB.setItem("likeSongsList", likeSongsList));
+      }
+      for (const key of ["historyList", "playList", "originalPlayList"] as const) {
+        if (isAccountSnapshotEqual(toRaw(this[key]), snapshot[key])) continue;
+        const value = cloneDeep(snapshot[key]);
+        this[key] = markRaw(value);
+        writes.push(musicDB.setItem(key, value));
+      }
+
+      await Promise.all(writes);
     },
     /**
      * 加载数据

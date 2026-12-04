@@ -1,5 +1,6 @@
 import type { SongType, LocalPlaylistType } from "@/types/main";
 import type { LocalScopeSnapshot } from "@/types/account";
+import { isAccountSnapshotEqual } from "@/utils/accountPreferences";
 import { cloneDeep } from "lodash-es";
 import localforage from "localforage";
 import { getStartupGuestSnapshot } from "@/utils/accountScope";
@@ -176,12 +177,24 @@ const createLocalStore = () => {
 
   /** 应用并持久化账户作用域数据 */
   const applyAccountSnapshot = async (snapshot: LocalScopeSnapshot): Promise<void> => {
-    localPlaylists.value = cloneDeep(snapshot.localPlaylists);
-    playlistSongs.value = cloneDeep(snapshot.playlistSongs || []);
-    await Promise.all([
-      saveLocalPlaylists(),
-      localDB.setItem("private-playlist-songs", cloneDeep(playlistSongs.value)),
-    ]);
+    const nextPlaylists = snapshot.localPlaylists;
+    const nextPlaylistSongs = snapshot.playlistSongs || [];
+    const playlistsChanged = !isAccountSnapshotEqual(toRaw(localPlaylists.value), nextPlaylists);
+    const playlistSongsChanged = !isAccountSnapshotEqual(
+      toRaw(playlistSongs.value),
+      nextPlaylistSongs,
+    );
+    const writes: Promise<unknown>[] = [];
+
+    if (playlistsChanged) {
+      localPlaylists.value = cloneDeep(nextPlaylists);
+      writes.push(saveLocalPlaylists());
+    }
+    if (playlistSongsChanged) {
+      playlistSongs.value = cloneDeep(nextPlaylistSongs);
+      writes.push(localDB.setItem("private-playlist-songs", cloneDeep(playlistSongs.value)));
+    }
+    await Promise.all(writes);
   };
 
   // 创建本地歌单
